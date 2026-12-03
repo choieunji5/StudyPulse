@@ -35,6 +35,13 @@ const getDb = () => {
            hr REAL, rmssd REAL, sdnn REAL, sqi REAL,
            change_pct REAL
          );
+         CREATE TABLE IF NOT EXISTS study (
+           id INTEGER PRIMARY KEY AUTOINCREMENT,
+           subject TEXT NOT NULL,
+           topic TEXT NOT NULL,
+           ts TEXT NOT NULL,
+           secs INTEGER NOT NULL
+         );
          CREATE TABLE IF NOT EXISTS logs (
            id INTEGER PRIMARY KEY AUTOINCREMENT,
            ts TEXT, msg TEXT
@@ -74,7 +81,26 @@ const dbLogs = async () => {
 const dbClear = async (subject) => {
   const db = await getDb();
   await db.runAsync('DELETE FROM sessions WHERE subject=?', [subject]);
+  await db.runAsync('DELETE FROM study WHERE subject=?', [subject]);
 };
+// 공부 기록 (공부 탭): 종료할 때 한 건씩 저장
+const dbStudyInsert = async (subject, topic, secs) => {
+  const db = await getDb();
+  await db.runAsync('INSERT INTO study (subject, topic, ts, secs) VALUES (?,?,?,?)', [subject, topic, new Date().toISOString(), secs]);
+};
+const dbStudyList = async (subject) => {
+  const db = await getDb();
+  return db.getAllAsync('SELECT * FROM study WHERE subject=? ORDER BY id DESC LIMIT 300', [subject]);
+};
+const dayKey = (d) => `${d.getFullYear()}-${d.getMonth() + 1}-${d.getDate()}`;
+const fmtMin = (m) => { const v = Math.floor(m); const h = Math.floor(v / 60); return h > 0 ? `${h}시간 ${v % 60}분` : `${v}분`; };
+// 내 휴식 타이밍: 기준 대비 컨디션이 떨어졌던(휴식 추천이 나온) 공부 시간들의 평균
+const calcPersonal = (rows) => {
+  const hit = (rows || []).filter((h) => h.kind === 'after' && h.study_min && h.change_pct !== null && h.change_pct !== undefined && h.change_pct <= -REST_DROP_PCT);
+  if (hit.length === 0) return null;
+  return { min: Math.max(10, Math.round(hit.reduce((a, h) => a + h.study_min, 0) / hit.length)), n: hit.length };
+};
+const TOPICS = ['전공', '과제', '어학', '시험', '기타'];
 
 // ===== 호흡 가이드 =====
 function Breathing({ onGoMeasure }) {
@@ -204,7 +230,12 @@ export default function App() {
   const [studyStart, setStudyStart] = useState(null);   // 공부 타이머 시작 시각(ms)
   const [now, setNow] = useState(Date.now());
   const nextAlertRef = useRef(STUDY_ALERT_MIN);
+  const alertMinRef = useRef(STUDY_ALERT_MIN);
+  const [topic, setTopic] = useState('전공');
+  const [studyRows, setStudyRows] = useState([]);
+  const [personal, setPersonal] = useState(null);
   const studyElapsedMin = studyStart ? Math.floor((now - studyStart) / 60000) : 0;
+  const studySecs = studyStart ? Math.max(0, Math.floor((now - studyStart) / 1000)) : 0;
   const camRef = useRef(null);
   const timerRef = useRef(null);
   const cancelRef = useRef(false);
@@ -218,7 +249,14 @@ export default function App() {
     try { setLogs(await dbLogs()); } catch (e) {}
   }, []);
   useEffect(() => { logEvent('앱 시작(또는 재시작)'); }, []);
+  const loadStudy = useCallback(async () => {
+    try {
+      setStudyRows(await dbStudyList(subject));
+      setPersonal(calcPersonal(await dbList(subject)));
+    } catch (e) {}
+  }, [subject]);
   useEffect(() => { if (tab === 'history') { loadHistory(); loadLogs(); } }, [tab, loadHistory, loadLogs]);
+  useEffect(() => { if (tab === 'study') loadStudy(); }, [tab, loadStudy]);
   useEffect(() => () => clearInterval(timerRef.current), []);
 
   // 공부 타이머: 1초마다 갱신, 설정 간격마다 측정 알림
@@ -229,12 +267,26 @@ export default function App() {
   }, [studyStart]);
   useEffect(() => {
     if (studyStart && studyElapsedMin >= nextAlertRef.current) {
-      nextAlertRef.current += STUDY_ALERT_MIN;
+      nextAlertRef.current += alertMinRef.current;
       Alert.alert('측정할 시간이에요', `공부 ${studyElapsedMin}분 경과. 측정 종류를 "공부 중·후"로 선택하고 1분 측정해 보세요.`);
     }
   }, [studyElapsedMin, studyStart]);
-  const startStudy = () => { nextAlertRef.current = STUDY_ALERT_MIN; setNow(Date.now()); setStudyStart(Date.now()); };
-  const resetStudy = () => { setStudyStart(null); nextAlertRef.current = STUDY_ALERT_MIN; };
+  const startStudy = async () => {
+    let m = STUDY_ALERT_MIN;
+    try { const p = calcPersonal(await dbList(subject)); if (p) m = p.min; } catch (e) {}   // 내 휴식 타이밍이 있으면 알림 간격에 사용
+    alertMinRef.current = m;
+    nextAlertRef.current = m;
+    setNow(Date.now());
+    setStudyStart(Date.now());
+  };
+  const resetStudy = () => { setStudyStart(null); nextAlertRef.current = alertMinRef.current; };
+  const endStudy = async () => {
+    if (!studyStart) return;
+    const secs = Math.floor((Date.now() - studyStart) / 1000);
+    if (secs >= 5) { try { await dbStudyInsert(subject, topic, secs); } catch (e) {} }
+    resetStudy();
+    loadStudy();
+  };
 
   const checkServer = async () => {
     try {
@@ -367,15 +419,13 @@ export default function App() {
           enableTorch={torchOn}
           onCameraReady={onCameraReady}
         />
-        {/* 카메라 화면 위에 손가락 모양 가이드: 이 모양에 맞춰 손가락 끝으로 카메라와 플래시를 덮는다 */}
+        {/* 성공 기준 안내: 손가락이 렌즈에 붙으면 화면 전체가 붉고 어둡게 보인다 */}
         <View pointerEvents="none" style={s.fingerOverlay}>
-          <View style={s.fingerShape}>
-            <Text style={s.fingerText}>손가락 끝을{'\n'}여기에</Text>
-          </View>
+          <Text style={s.goalText}>목표: 화면 전체가 붉고 어둡게</Text>
         </View>
         <View style={s.recPanel}>
-          <Text style={s.recTitle}>손가락 끝을 위 노란 모양에 맞춰 올리세요</Text>
-          <Text style={s.recSub}>카메라와 플래시를 함께, 가볍게 덮어요. 위 영상이 붉게 변하면 잘 덮인 거예요. 손과 팔은 고정하세요</Text>
+          <Text style={s.recTitle}>손가락 끝을 카메라 렌즈에 살짝 붙이세요</Text>
+          <Text style={s.recSub}>렌즈 두 개와 플래시를 한꺼번에 덮고, 위 화면이 붉게 변하면 성공이에요. 손과 팔은 고정하세요</Text>
           <Text style={s.recTime}>{elapsed} / {MEASURE_SEC}초</Text>
           <View style={s.barBg}><View style={[s.barFill, { width: `${Math.min(100, (elapsed / MEASURE_SEC) * 100)}%` }]} /></View>
           <Btn title={torchOn ? '플래시 끄기' : '플래시 켜기'} ghost onPress={() => setTorchOn((v) => !v)} />
@@ -458,7 +508,7 @@ export default function App() {
       <Text style={s.title}>StudyPulse</Text>
       {USE_MOCK ? <Text style={s.mockBanner}>데모 모드: 가짜 수치입니다 (실제 측정 아님)</Text> : null}
       <View style={s.tabs}>
-        {[['measure', '측정'], ['history', '기록'], ['breath', '호흡']].map(([k, t]) => (
+        {[['measure', '측정'], ['study', '공부'], ['history', '기록'], ['breath', '호흡']].map(([k, t]) => (
           <Chip key={k} title={t} active={tab === k} onPress={() => setTab(k)} />
         ))}
       </View>
@@ -475,7 +525,7 @@ export default function App() {
           </View>
           <View style={s.timerBox}>
             <Text style={s.h3}>{studyStart ? `공부 중 · ${studyElapsedMin}분 경과` : '공부 타이머 꺼짐'}</Text>
-            <Text style={s.caption}>{studyStart ? `${STUDY_ALERT_MIN}분마다 측정 알림 (앱이 켜져 있을 때)` : '기준 측정을 저장하면 자동으로 시작돼요'}</Text>
+            <Text style={s.caption}>{studyStart ? `${alertMinRef.current}분마다 측정 알림 (앱이 켜져 있을 때)` : '기준 측정을 저장하면 자동으로 시작돼요'}</Text>
             <View style={s.row}>
               {!studyStart ? <Chip title="공부 시작" onPress={startStudy} /> : <Chip title="타이머 초기화" onPress={resetStudy} />}
             </View>
@@ -500,6 +550,70 @@ export default function App() {
           {renderResult()}
         </ScrollView>
       )}
+
+      {tab === 'study' && (() => {
+        const todayK = dayKey(new Date());
+        const todaySecs = studyRows.filter((r) => dayKey(new Date(r.ts)) === todayK).reduce((a, r) => a + r.secs, 0) + studySecs;
+        const days = Array.from({ length: 7 }, (_, i) => {
+          const d = new Date(); d.setDate(d.getDate() - (6 - i));
+          const k = dayKey(d);
+          const secs = studyRows.filter((r) => dayKey(new Date(r.ts)) === k).reduce((a, r) => a + r.secs, 0) + (i === 6 ? studySecs : 0);
+          return { label: `${d.getMonth() + 1}/${d.getDate()}`, min: secs / 60 };
+        });
+        const maxMin = Math.max(30, ...days.map((d) => d.min));
+        const byTopic = TOPICS.map((tp) => ({ tp, min: studyRows.filter((r) => r.topic === tp && dayKey(new Date(r.ts)) === todayK).reduce((a, r) => a + r.secs, 0) / 60 + (studyStart && tp === topic ? studySecs / 60 : 0) })).filter((x) => x.min > 0);
+        const mm = String(Math.floor(studySecs / 60)).padStart(2, '0');
+        const ss = String(studySecs % 60).padStart(2, '0');
+        return (
+          <ScrollView contentContainerStyle={{ paddingBottom: 40 }}>
+            <View style={s.studyHero}>
+              <Text style={s.studyHeroLabel}>오늘 공부한 시간</Text>
+              <Text style={s.studyHeroVal}>{fmtMin(todaySecs / 60)}</Text>
+            </View>
+            <Text style={s.label}>무엇을 공부하나요?</Text>
+            <View style={[s.row, { flexWrap: 'wrap' }]}>
+              {TOPICS.map((tp) => <Chip key={tp} title={tp} active={topic === tp} onPress={() => setTopic(tp)} />)}
+            </View>
+            <View style={s.studyTimerBox}>
+              <Text style={s.studyTimer}>{mm}:{ss}</Text>
+              <Text style={s.caption}>{studyStart ? `${topic} 공부 중 · ${alertMinRef.current}분마다 측정 알림` : '시작을 누르면 공부 타이머가 돌아가요'}</Text>
+            </View>
+            {!studyStart ? <Btn title="공부 시작" onPress={startStudy} /> : <Btn title="공부 종료·저장" onPress={endStudy} />}
+            <View style={s.guideBox}>
+              <Text style={s.guideTitle}>내 휴식 타이밍</Text>
+              {personal ? (
+                <Text style={s.guideLine}>측정 {personal.n}회 기준, 나는 공부 약 {personal.min}분 뒤부터 컨디션이 떨어졌어요. 다음 공부부터 {personal.min}분마다 알려드려요.</Text>
+              ) : (
+                <Text style={s.guideLine}>"공부 중·후" 측정에서 휴식 추천이 쌓이면 내가 몇 분 뒤에 지치는지 알려드려요. 지금은 기본 {STUDY_ALERT_MIN}분마다 알려요.</Text>
+              )}
+            </View>
+            <View style={s.trendBox}>
+              <Text style={s.guideTitle}>최근 7일 공부 시간 (분)</Text>
+              <View style={{ flexDirection: 'row', alignItems: 'flex-end', height: 150, marginTop: 6 }}>
+                {days.map((d, i) => (
+                  <View key={i} style={{ flex: 1, alignItems: 'center', justifyContent: 'flex-end' }}>
+                    <Text style={s.trendVal}>{Math.round(d.min)}</Text>
+                    <View style={{ width: '60%', height: Math.max(3, (d.min / maxMin) * 100), backgroundColor: i === 6 ? C.teal : '#9DB8C0', borderRadius: 4 }} />
+                    <Text style={[s.trendVal, { marginTop: 4 }]}>{d.label}</Text>
+                  </View>
+                ))}
+              </View>
+            </View>
+            {byTopic.length > 0 ? (
+              <View style={s.trendBox}>
+                <Text style={s.guideTitle}>오늘 과목별</Text>
+                {byTopic.map((x) => (
+                  <View key={x.tp} style={{ flexDirection: 'row', alignItems: 'center', marginTop: 6 }}>
+                    <Text style={[s.guideLine, { width: 46 }]}>{x.tp}</Text>
+                    <View style={{ height: 10, borderRadius: 5, backgroundColor: C.teal, width: `${Math.max(4, (x.min / Math.max(...byTopic.map((y) => y.min))) * 60)}%` }} />
+                    <Text style={[s.caption, { marginLeft: 8 }]}>{fmtMin(x.min)}</Text>
+                  </View>
+                ))}
+              </View>
+            ) : null}
+          </ScrollView>
+        );
+      })()}
 
       {tab === 'history' && (
         <ScrollView contentContainerStyle={{ paddingBottom: 40 }}>
@@ -595,6 +709,11 @@ const s = StyleSheet.create({
   root: { flex: 1, backgroundColor: C.white, paddingTop: 56, paddingHorizontal: 20 },
   title: { fontSize: 26, fontWeight: '800', color: C.navy, marginBottom: 12 },
   tabs: { flexDirection: 'row', gap: 8, marginBottom: 12 },
+  studyHero: { backgroundColor: C.navy, borderRadius: 14, padding: 18, alignItems: 'center' },
+  studyHeroLabel: { color: '#8FA3BF', fontSize: 13, fontWeight: '700' },
+  studyHeroVal: { color: C.white, fontSize: 34, fontWeight: '800', marginTop: 4 },
+  studyTimerBox: { alignItems: 'center', paddingVertical: 14 },
+  studyTimer: { fontSize: 52, fontWeight: '800', color: C.navy },
   sumText: { fontSize: 20, fontWeight: '800', marginBottom: 10 },
   guideBox: { backgroundColor: '#EAF4F6', borderRadius: 10, padding: 12, marginTop: 14 },
   guideTitle: { fontSize: 14, fontWeight: '800', color: C.navy, marginBottom: 4 },
@@ -625,13 +744,12 @@ const s = StyleSheet.create({
   circleText: { color: C.white, fontSize: 16, fontWeight: '700', textAlign: 'center', paddingHorizontal: 20 },
   hrow: { flexDirection: 'row', paddingVertical: 12, borderBottomWidth: 1, borderBottomColor: C.light },
   recWrap: { flex: 1, backgroundColor: C.navy },
-  camera: { height: 260, marginTop: 56, marginHorizontal: 20, borderRadius: 12, overflow: 'hidden' },
+  camera: { height: 200, marginTop: 56, marginHorizontal: 20, borderRadius: 12, overflow: 'hidden' },
   recPanel: { padding: 24, alignItems: 'center', gap: 10 },
   recTitle: { color: C.white, fontSize: 17, fontWeight: '800', textAlign: 'center' },
   recSub: { color: '#8FA3BF', fontSize: 13, textAlign: 'center' },
-  fingerOverlay: { position: 'absolute', top: 56, left: 20, right: 20, height: 260, alignItems: 'center', justifyContent: 'center', zIndex: 5 },
-  fingerShape: { width: 120, height: 200, borderTopLeftRadius: 60, borderTopRightRadius: 60, borderBottomLeftRadius: 14, borderBottomRightRadius: 14, borderWidth: 3, borderColor: '#FFD166', borderStyle: 'dashed', backgroundColor: 'rgba(255,209,102,0.18)', alignItems: 'center', justifyContent: 'center', marginTop: 50 },
-  fingerText: { color: '#FFD166', fontSize: 15, fontWeight: '800', textAlign: 'center' },
+  fingerOverlay: { position: 'absolute', top: 56, left: 20, right: 20, height: 200, justifyContent: 'flex-end', alignItems: 'center', paddingBottom: 10, zIndex: 5 },
+  goalText: { color: '#FFD166', fontSize: 14, fontWeight: '800', backgroundColor: 'rgba(0,0,0,0.45)', paddingHorizontal: 10, paddingVertical: 4, borderRadius: 8, overflow: 'hidden' },
   recTime: { color: C.white, fontSize: 40, fontWeight: '800', marginTop: 12 },
   barBg: { width: '100%', height: 8, backgroundColor: '#33415f', borderRadius: 4, overflow: 'hidden' },
   barFill: { height: 8, backgroundColor: C.teal },
