@@ -1,6 +1,7 @@
 """PPG 분석 서버: 앱에서 보낸 손가락 영상(.mov/.mp4)을 받아 HR, RMSSD, SDNN, 품질(SQI)을 계산한다."""
 import os
 import tempfile
+import time
 
 import cv2
 import numpy as np
@@ -108,6 +109,7 @@ def health():
 
 @app.post("/analyze")
 def analyze():
+    t0 = time.time()
     if "video" not in request.files:
         return jsonify({"ok": False, "reason": "영상 파일이 없어요."}), 400
     up = request.files["video"]
@@ -115,8 +117,14 @@ def analyze():
     with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as tmp:
         up.save(tmp.name)
         path = tmp.name
+    t1 = time.time()
+    size_mb = os.path.getsize(path) / 1e6
     try:
-        return jsonify(analyze_video(path))
+        res = analyze_video(path)
+        t2 = time.time()
+        res["timing"] = {"upload_s": round(t1 - t0, 1), "analyze_s": round(t2 - t1, 1), "mb": round(size_mb, 1)}
+        print(f"[analyze] size={size_mb:.1f}MB upload={t1 - t0:.1f}s analyze={t2 - t1:.1f}s ok={res.get('ok')}", flush=True)
+        return jsonify(res)
     except Exception as e:  # 시연 중 서버가 죽지 않도록
         return jsonify({"ok": False, "reason": f"분석 중 오류: {e}"}), 500
     finally:
