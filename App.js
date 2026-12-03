@@ -399,8 +399,24 @@ export default function App() {
       );
     }
     const restRec = kind === 'after' && result.change !== null && result.change <= -REST_DROP_PCT;
+    // 한눈에 보이는 요약 문장
+    let sumText = null; let sumColor = C.teal;
+    if (kind === 'baseline') {
+      sumText = '기준값이 저장됐어요. 이제 공부를 시작하세요!';
+    } else if (result.change !== null && result.ref) {
+      const pct = Math.abs(result.change).toFixed(0);
+      if (kind === 'after') {
+        if (restRec) { sumText = `기준보다 ${pct}% 낮아요. 쉬어갈 때예요`; sumColor = C.red; }
+        else if (result.change < 0) { sumText = `기준보다 ${pct}% 낮지만 아직 괜찮아요`; }
+        else { sumText = '기준 이상이에요. 컨디션 좋아요'; }
+      } else if (kind === 'breath') {
+        sumText = result.change >= 0 ? `호흡 후 ${pct}% 회복했어요` : `호흡 후에도 ${pct}% 낮아요. 조금 더 쉬어요`;
+        if (result.change < 0) sumColor = C.red;
+      }
+    }
     return (
       <View style={s.card}>
+        {sumText ? <Text style={[s.sumText, { color: sumColor }]}>{sumText}</Text> : null}
         <Wave data={result.waveform} />
         <View style={s.row}>
           <Stat label="심박수" value={`${result.hr}`} unit="bpm" />
@@ -464,6 +480,12 @@ export default function App() {
               <TextInput style={s.input} value={studyMin} onChangeText={setStudyMin} keyboardType="number-pad" placeholder={studyStart ? `자동: ${studyElapsedMin}분` : '예: 100'} />
             </>
           )}
+          <View style={s.guideBox}>
+            <Text style={s.guideTitle}>잘 재는 방법</Text>
+            <Text style={s.guideLine}>1. 손가락 끝으로 카메라와 플래시를 함께 덮어요</Text>
+            <Text style={s.guideLine}>2. 세게 누르지 말고 가볍게 대요</Text>
+            <Text style={s.guideLine}>3. 팔꿈치를 책상에 받치고 {MEASURE_SEC}초간 가만히 있어요</Text>
+          </View>
           <Btn title={`측정 시작 (${MEASURE_SEC}초)`} onPress={begin} disabled={phase === 'analyzing'} />
           <Btn title="서버 연결 확인" ghost onPress={checkServer} />
           {renderResult()}
@@ -474,6 +496,7 @@ export default function App() {
         <ScrollView contentContainerStyle={{ paddingBottom: 40 }}>
           <Text style={s.label}>{subject} 측정 기록 (최근 50개)</Text>
           {history.length === 0 ? <Text style={s.sub}>아직 기록이 없어요.</Text> : null}
+          <TrendChart items={history} />
           {history.map((h) => (
             <View key={h.id} style={s.hrow}>
               <View style={{ flex: 1 }}>
@@ -510,6 +533,33 @@ export default function App() {
   );
 }
 
+// RMSSD 변화 그래프 (오래된 것 -> 최신 순, 최대 10개). 막대 색: 기준=회색, 공부 후=주황, 호흡 후=청록
+const KIND_COLOR = { baseline: '#8A93A6', after: '#E08A2E', breath: '#2A7F8E' };
+const TrendChart = ({ items }) => {
+  const pts = (items || []).filter((h) => h.rmssd).slice(0, 10).reverse();
+  if (pts.length < 2) return null;
+  const max = Math.max(...pts.map((h) => h.rmssd));
+  const H = 110;
+  return (
+    <View style={s.trendBox}>
+      <Text style={s.guideTitle}>RMSSD 변화 (ms)</Text>
+      <View style={{ flexDirection: 'row', alignItems: 'flex-end', height: H + 34, marginTop: 6 }}>
+        {pts.map((h) => (
+          <View key={h.id} style={{ flex: 1, alignItems: 'center', justifyContent: 'flex-end' }}>
+            <Text style={s.trendVal}>{Math.round(h.rmssd)}</Text>
+            <View style={{ width: '60%', height: Math.max(4, (h.rmssd / max) * H), backgroundColor: KIND_COLOR[h.kind] || C.teal, borderRadius: 4 }} />
+          </View>
+        ))}
+      </View>
+      <View style={{ flexDirection: 'row', gap: 12, marginTop: 8 }}>
+        <Text style={[s.caption, { color: KIND_COLOR.baseline }]}>■ 공부 전</Text>
+        <Text style={[s.caption, { color: KIND_COLOR.after }]}>■ 공부 중·후</Text>
+        <Text style={[s.caption, { color: KIND_COLOR.breath }]}>■ 호흡 후</Text>
+      </View>
+    </View>
+  );
+};
+
 const Stat = ({ label, value, unit }) => (
   <View style={{ alignItems: 'center', flex: 1 }}>
     <Text style={s.caption}>{label}</Text>
@@ -522,6 +572,12 @@ const s = StyleSheet.create({
   root: { flex: 1, backgroundColor: C.white, paddingTop: 56, paddingHorizontal: 20 },
   title: { fontSize: 26, fontWeight: '800', color: C.navy, marginBottom: 12 },
   tabs: { flexDirection: 'row', gap: 8, marginBottom: 12 },
+  sumText: { fontSize: 20, fontWeight: '800', marginBottom: 10 },
+  guideBox: { backgroundColor: '#EAF4F6', borderRadius: 10, padding: 12, marginTop: 14 },
+  guideTitle: { fontSize: 14, fontWeight: '800', color: C.navy, marginBottom: 4 },
+  guideLine: { fontSize: 13, color: C.navy, lineHeight: 20 },
+  trendBox: { backgroundColor: C.light, borderRadius: 10, padding: 12, marginTop: 10 },
+  trendVal: { fontSize: 11, color: C.navy, marginBottom: 2 },
   mockBanner: { backgroundColor: '#FDECEA', color: '#B3412E', fontWeight: '700', fontSize: 13, padding: 8, borderRadius: 6, marginBottom: 10, overflow: 'hidden' },
   row: { flexDirection: 'row', gap: 8, marginVertical: 8, alignItems: 'center' },
   center: { alignItems: 'center', paddingVertical: 20, gap: 12 },
