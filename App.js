@@ -1,0 +1,500 @@
+// StudyPulse - 공부 컨디션 모니터링 및 휴식 타이밍 추천 앱 (Expo Snack용 단일 파일)
+// 흐름: 영상 촬영(플래시 ON) -> 서버 분석(HR/RMSSD) -> SQLite 저장 -> 기준선 대비 변화로 휴식 제안
+import React, { useEffect, useRef, useState, useCallback } from 'react';
+import {
+  View, Text, TouchableOpacity, StyleSheet, ScrollView, TextInput,
+  Animated, Easing, ActivityIndicator, Alert,
+} from 'react-native';
+import { CameraView, useCameraPermissions, useMicrophonePermissions } from 'expo-camera';
+import * as SQLite from 'expo-sqlite';
+
+// ===== 설정 (여기만 바꾸면 됨) =====
+const USE_MOCK = true;        // true: 서버 없이 앱 흐름만 테스트(가짜 수치). 실제 측정은 false로!
+const SERVER_URL = 'http://192.168.0.10:5000'; // 실제 분석 서버 주소 (PC의 IP 또는 클라우드 주소)
+const MEASURE_SEC = USE_MOCK ? 10 : 60;  // 측정 시간(초). 서버 분석은 최소 30초 이상 필요
+const REST_DROP_PCT = 15;     // 기준선 대비 RMSSD가 이 비율 이상 떨어지면 휴식 추천
+const STUDY_ALERT_MIN = 50;   // 공부 타이머가 이 간격(분)마다 측정하라고 알려줌 (앱이 켜져 있을 때만)
+const BREATH_CYCLES = 6;      // 호흡 가이드 반복 횟수(4초 들숨 + 6초 날숨 = 10초/회)
+
+const C = { navy: '#1F2A44', teal: '#2A7F8E', light: '#F3F5F7', gray: '#5B6B8C', white: '#FFFFFF', red: '#B3412E' };
+const KIND_LABEL = { baseline: '공부 전(기준)', after: '공부 중·후', breath: '호흡 후' };
+
+// ===== DB (SQLite) =====
+let dbPromise = null;
+const getDb = () => {
+  if (!dbPromise) {
+    dbPromise = (async () => {
+      const db = await SQLite.openDatabaseAsync('studypulse.db');
+      await db.execAsync(
+        `CREATE TABLE IF NOT EXISTS sessions (
+           id INTEGER PRIMARY KEY AUTOINCREMENT,
+           subject TEXT NOT NULL,
+           kind TEXT NOT NULL,
+           ts TEXT NOT NULL,
+           study_min INTEGER,
+           hr REAL, rmssd REAL, sdnn REAL, sqi REAL,
+           change_pct REAL
+         );`
+      );
+      return db;
+    })();
+  }
+  return dbPromise;
+};
+const dbInsert = async (r) => {
+  const db = await getDb();
+  await db.runAsync(
+    'INSERT INTO sessions (subject, kind, ts, study_min, hr, rmssd, sdnn, sqi, change_pct) VALUES (?,?,?,?,?,?,?,?,?)',
+    [r.subject, r.kind, r.ts, r.study_min, r.hr, r.rmssd, r.sdnn, r.sqi, r.change_pct]
+  );
+};
+const dbLatest = async (subject, kind) => {
+  const db = await getDb();
+  return db.getFirstAsync('SELECT * FROM sessions WHERE subject=? AND kind=? ORDER BY id DESC LIMIT 1', [subject, kind]);
+};
+const dbList = async (subject) => {
+  const db = await getDb();
+  return db.getAllAsync('SELECT * FROM sessions WHERE subject=? ORDER BY id DESC LIMIT 50', [subject]);
+};
+const dbClear = async (subject) => {
+  const db = await getDb();
+  await db.runAsync('DELETE FROM sessions WHERE subject=?', [subject]);
+};
+
+// ===== 호흡 가이드 =====
+function Breathing({ onGoMeasure }) {
+  const scale = useRef(new Animated.Value(0.6)).current;
+  const stopRef = useRef(false);
+  const [running, setRunning] = useState(false);
+  const [label, setLabel] = useState('시작을 눌러 주세요');
+  const [count, setCount] = useState(0);
+
+  useEffect(() => () => { stopRef.current = true; }, []);
+
+  const anim = (to, ms) =>
+    new Promise((res) =>
+      Animated.timing(scale, { toValue: to, duration: ms, easing: Easing.inOut(Easing.ease), useNativeDriver: true }).start(res)
+    );
+
+  const run = async () => {
+    stopRef.current = false;
+    setRunning(true);
+    for (let i = 0; i < BREATH_CYCLES && !stopRef.current; i++) {
+      setCount(i + 1);
+      setLabel('들이쉬기 (4초)');
+      await anim(1, 4000);
+      if (stopRef.current) break;
+      setLabel('내쉬기 (6초)');
+      await anim(0.6, 6000);
+    }
+    setRunning(false);
+    setLabel(stopRef.current ? '중단했어요' : '완료! 이제 호흡 후 측정을 해 보세요');
+  };
+
+  return (
+    <View style={s.center}>
+      <Text style={s.h2}>호흡 가이드</Text>
+      <Text style={s.sub}>4초 들이쉬고 6초 내쉬기, 총 {BREATH_CYCLES}회</Text>
+      <Animated.View style={[s.circle, { transform: [{ scale }] }]}>
+        <Text style={s.circleText}>{label}</Text>
+      </Animated.View>
+      {running ? <Text style={s.sub}>{count} / {BREATH_CYCLES}회</Text> : null}
+      {!running ? (
+        <>
+          <Btn title="시작" onPress={run} />
+          <Btn title="호흡 후 측정하러 가기" ghost onPress={onGoMeasure} />
+        </>
+      ) : (
+        <Btn title="중단" ghost onPress={() => { stopRef.current = true; }} />
+      )}
+    </View>
+  );
+}
+
+// ===== 작은 컴포넌트 =====
+const Btn = ({ title, onPress, ghost, disabled }) => (
+  <TouchableOpacity
+    style={[s.btn, ghost && s.btnGhost, disabled && { opacity: 0.4 }]}
+    onPress={onPress}
+    disabled={disabled}
+  >
+    <Text style={[s.btnText, ghost && { color: C.teal }]}>{title}</Text>
+  </TouchableOpacity>
+);
+
+const Chip = ({ title, active, onPress }) => (
+  <TouchableOpacity style={[s.chip, active && s.chipActive]} onPress={onPress}>
+    <Text style={[s.chipText, active && { color: C.white }]}>{title}</Text>
+  </TouchableOpacity>
+);
+
+// 파형 표시 (외부 라이브러리 없이 View로 그림)
+function Wave({ data }) {
+  if (!data || data.length < 2) return null;
+  const N = 70, W = 300, H = 80, amp = H / 2 - 4;
+  const bars = Array.from({ length: N }, (_, i) => data[Math.floor((i * data.length) / N)] || 0);
+  return (
+    <View style={{ width: W, height: H, backgroundColor: C.light, alignSelf: 'center' }}>
+      {bars.map((v, i) => (
+        <View
+          key={i}
+          style={{
+            position: 'absolute', left: 4 + i * (W - 8) / N, width: 3,
+            top: v >= 0 ? H / 2 - v * amp : H / 2,
+            height: Math.max(1, Math.abs(v) * amp),
+            backgroundColor: C.teal,
+          }}
+        />
+      ))}
+    </View>
+  );
+}
+
+// ===== 메인 앱 =====
+export default function App() {
+  const [tab, setTab] = useState('measure');          // measure | history | breath
+  const [subject, setSubject] = useState('P01');      // 익명 참가자 코드
+  const [kind, setKind] = useState('baseline');
+  const [studyMin, setStudyMin] = useState('');
+  const [phase, setPhase] = useState('idle');         // idle | recording | analyzing | done
+  const [elapsed, setElapsed] = useState(0);
+  const [result, setResult] = useState(null);
+  const [history, setHistory] = useState([]);
+  const [perm, requestPerm] = useCameraPermissions();
+  const [micPerm, requestMic] = useMicrophonePermissions();
+  const [torchOn, setTorchOn] = useState(false);      // 플래시(토치): 녹화 시작 후에 켠다
+  const [studyStart, setStudyStart] = useState(null);   // 공부 타이머 시작 시각(ms)
+  const [now, setNow] = useState(Date.now());
+  const nextAlertRef = useRef(STUDY_ALERT_MIN);
+  const studyElapsedMin = studyStart ? Math.floor((now - studyStart) / 60000) : 0;
+  const camRef = useRef(null);
+  const timerRef = useRef(null);
+  const cancelRef = useRef(false);
+  const startedRef = useRef(false);
+
+  const loadHistory = useCallback(async () => {
+    try { setHistory(await dbList(subject)); } catch (e) { Alert.alert('DB 오류', String(e)); }
+  }, [subject]);
+
+  useEffect(() => { if (tab === 'history') loadHistory(); }, [tab, loadHistory]);
+  useEffect(() => () => clearInterval(timerRef.current), []);
+
+  // 공부 타이머: 1초마다 갱신, 설정 간격마다 측정 알림
+  useEffect(() => {
+    if (!studyStart) return undefined;
+    const id = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(id);
+  }, [studyStart]);
+  useEffect(() => {
+    if (studyStart && studyElapsedMin >= nextAlertRef.current) {
+      nextAlertRef.current += STUDY_ALERT_MIN;
+      Alert.alert('측정할 시간이에요', `공부 ${studyElapsedMin}분 경과. 측정 종류를 "공부 중·후"로 선택하고 1분 측정해 보세요.`);
+    }
+  }, [studyElapsedMin, studyStart]);
+  const startStudy = () => { nextAlertRef.current = STUDY_ALERT_MIN; setNow(Date.now()); setStudyStart(Date.now()); };
+  const resetStudy = () => { setStudyStart(null); nextAlertRef.current = STUDY_ALERT_MIN; };
+
+  const checkServer = async () => {
+    try {
+      const r = await fetch(`${SERVER_URL}/health`);
+      const j = await r.json();
+      Alert.alert('서버 연결', j.status === 'ok' ? '연결 성공!' : '응답이 이상해요');
+    } catch (e) {
+      Alert.alert('서버 연결 실패', `${SERVER_URL}\n\nPC 서버 실행 여부, IP 주소, 같은 Wi-Fi인지 확인하세요.`);
+    }
+  };
+
+  const begin = async () => {
+    if (!perm || !perm.granted) {
+      const r = await requestPerm();
+      if (!r.granted) { Alert.alert('카메라 권한이 필요해요'); return; }
+    }
+    // 무음 촬영이지만 일부 환경에서 영상 녹화 시 마이크 권한을 요구하므로 미리 요청(거부해도 진행)
+    if (micPerm && !micPerm.granted) { try { await requestMic(); } catch (e) {} }
+    setResult(null);
+    cancelRef.current = false;
+    startedRef.current = false;
+    setElapsed(0);
+    setTorchOn(false);
+    setPhase('recording');
+  };
+
+  const onCameraReady = async () => {
+    if (startedRef.current) return;
+    startedRef.current = true;
+    await new Promise((r) => setTimeout(r, 700)); // 플래시 안정화
+    timerRef.current = setInterval(() => setElapsed((e) => e + 1), 1000);
+    try {
+      const rec = camRef.current.recordAsync({ maxDuration: MEASURE_SEC, mute: true, videoQuality: '480p' });
+      // 녹화 시작 직후에 토치를 켜야 iOS에서 꺼지지 않음 (서버는 초반 5초를 분석에서 제외)
+      setTimeout(() => setTorchOn(true), 800);
+      const video = await rec;
+      clearInterval(timerRef.current);
+      setTorchOn(false);
+      if (cancelRef.current) { setPhase('idle'); return; }
+      await analyze(video.uri);
+    } catch (e) {
+      clearInterval(timerRef.current);
+      setPhase('idle');
+      Alert.alert('촬영 오류', String(e));
+    }
+  };
+
+  const cancel = () => {
+    cancelRef.current = true;
+    try { camRef.current && camRef.current.stopRecording(); } catch (e) {}
+    clearInterval(timerRef.current);
+    setTorchOn(false);
+    setPhase('idle');
+  };
+
+  const analyze = async (uri) => {
+    setPhase('analyzing');
+    try {
+      if (USE_MOCK) {
+        // 데모 모드: 서버 호출 없이 가짜 값 생성 (UI·DB·휴식 추천 흐름 테스트용)
+        await new Promise((r) => setTimeout(r, 800));
+        const rnd = (a, b) => Math.round((a + Math.random() * (b - a)) * 10) / 10;
+        const mock = {
+          ok: true, good: true, sqi: 0.9, beats: 55,
+          hr: rnd(68, 82),
+          rmssd: kind === 'baseline' ? rnd(42, 55) : kind === 'after' ? rnd(30, 42) : rnd(45, 58),
+          sdnn: rnd(40, 60),
+          waveform: Array.from({ length: 150 }, (_, i) => Math.sin(i / 3.2) * 0.8 + (Math.random() - 0.5) * 0.1),
+        };
+        const refM = kind === 'after' ? await dbLatest(subject, 'baseline')
+          : kind === 'breath' ? await dbLatest(subject, 'after') : null;
+        const chM = refM && refM.rmssd ? ((mock.rmssd - refM.rmssd) / refM.rmssd) * 100 : null;
+        await dbInsert({
+          subject, kind, ts: new Date().toISOString(),
+          study_min: studyMin ? parseInt(studyMin, 10) : (kind === 'after' && studyStart ? studyElapsedMin : null),
+          hr: mock.hr, rmssd: mock.rmssd, sdnn: mock.sdnn, sqi: mock.sqi, change_pct: chM,
+        });
+        setResult({ ...mock, change: chM, ref: refM, saved: true });
+        if (kind === 'baseline' && !studyStart) startStudy();
+        setPhase('done');
+        return;
+      }
+      const ext = (uri.split('.').pop() || 'mov').toLowerCase();
+      const form = new FormData();
+      form.append('video', { uri, name: `ppg.${ext}`, type: ext === 'mp4' ? 'video/mp4' : 'video/quicktime' });
+      const res = await fetch(`${SERVER_URL}/analyze`, { method: 'POST', body: form });
+      const data = await res.json();
+      if (!data.ok) { setResult({ error: data.reason }); setPhase('done'); return; }
+      if (!data.good) {
+        setResult({ ...data, poor: true });
+        setPhase('done');
+        return;
+      }
+      // 비교 기준: 공부 후 -> 공부 전(기준), 호흡 후 -> 직전 공부 후
+      const ref = kind === 'after' ? await dbLatest(subject, 'baseline')
+        : kind === 'breath' ? await dbLatest(subject, 'after') : null;
+      const change = ref && ref.rmssd ? ((data.rmssd - ref.rmssd) / ref.rmssd) * 100 : null;
+      await dbInsert({
+        subject, kind, ts: new Date().toISOString(),
+        study_min: studyMin ? parseInt(studyMin, 10) : (kind === 'after' && studyStart ? studyElapsedMin : null),
+        hr: data.hr, rmssd: data.rmssd, sdnn: data.sdnn, sqi: data.sqi, change_pct: change,
+      });
+      setResult({ ...data, change, ref, saved: true });
+      if (kind === 'baseline' && !studyStart) startStudy();
+      setPhase('done');
+    } catch (e) {
+      setResult({ error: `서버 통신 실패: ${e}\n서버 주소(${SERVER_URL})를 확인하세요.` });
+      setPhase('done');
+    }
+  };
+
+  // ----- 화면: 촬영 중 -----
+  if (phase === 'recording') {
+    return (
+      <View style={s.recWrap}>
+        <CameraView
+          ref={camRef}
+          style={s.camera}
+          facing="back"
+          mode="video"
+          enableTorch={torchOn}
+          onCameraReady={onCameraReady}
+        />
+        <View style={s.recPanel}>
+          <Text style={s.recTitle}>손가락으로 카메라와 플래시를 가볍게 덮으세요</Text>
+          <Text style={s.recSub}>세게 누르지 말고, 손과 팔을 고정한 채 가만히 앉아 계세요</Text>
+          <Text style={s.recTime}>{elapsed} / {MEASURE_SEC}초</Text>
+          <View style={s.barBg}><View style={[s.barFill, { width: `${Math.min(100, (elapsed / MEASURE_SEC) * 100)}%` }]} /></View>
+          <Btn title={torchOn ? '플래시 끄기' : '플래시 켜기'} ghost onPress={() => setTorchOn((v) => !v)} />
+          <Btn title="취소" ghost onPress={cancel} />
+        </View>
+      </View>
+    );
+  }
+
+  // ----- 결과 카드 -----
+  const renderResult = () => {
+    if (phase === 'analyzing') {
+      return <View style={s.center}><ActivityIndicator size="large" color={C.teal} /><Text style={s.sub}>서버에서 분석 중...</Text></View>;
+    }
+    if (!result) return null;
+    if (result.error) return <View style={s.card}><Text style={[s.h3, { color: C.red }]}>측정 실패</Text><Text style={s.body}>{result.error}</Text></View>;
+    if (result.poor) {
+      return (
+        <View style={s.card}>
+          <Text style={[s.h3, { color: C.red }]}>신호 품질이 낮아요 (SQI {result.sqi})</Text>
+          <Text style={s.body}>저장하지 않았어요. 아래 힌트를 확인하고 다시 측정해 주세요.</Text>
+          {result.saturated > 0.3 ? <Text style={s.hint}>• 화면이 너무 밝게 포화됐어요. 손가락을 플래시에서 살짝 띄워 보세요.</Text> : null}
+          {result.spec_conc < 0.4 ? <Text style={s.hint}>• 맥박 리듬이 일정하게 잡히지 않아요. 손과 팔을 책상에 고정하세요.</Text> : null}
+          {result.valid_ratio < 0.7 ? <Text style={s.hint}>• 유효한 박동이 적어요. 세게 누르지 말고 가볍게 덮어 주세요.</Text> : null}
+          <Text style={s.caption}>유효비율 {result.valid_ratio} · 스펙트럼집중 {result.spec_conc} · 포화 {result.saturated}</Text>
+        </View>
+      );
+    }
+    const restRec = kind === 'after' && result.change !== null && result.change <= -REST_DROP_PCT;
+    return (
+      <View style={s.card}>
+        <Wave data={result.waveform} />
+        <View style={s.row}>
+          <Stat label="심박수" value={`${result.hr}`} unit="bpm" />
+          <Stat label="RMSSD" value={`${result.rmssd}`} unit="ms" />
+          <Stat label="SDNN" value={`${result.sdnn}`} unit="ms" />
+        </View>
+        <Text style={s.caption}>신호 품질 SQI {result.sqi} · 유효 박동 {result.beats}개 · 저장됨</Text>
+        {result.valid_ratio !== undefined ? (
+          <Text style={s.caption}>유효비율 {result.valid_ratio} · 스펙트럼집중 {result.spec_conc} · 포화 {result.saturated}</Text>
+        ) : null}
+        {result.change !== null && result.ref ? (
+          <View style={{ marginTop: 12 }}>
+            <Text style={s.body}>
+              {kind === 'after' ? '공부 전 기준' : '직전 공부 후'} RMSSD {result.ref.rmssd}ms 대비{' '}
+              <Text style={{ fontWeight: '700' }}>{result.change >= 0 ? '+' : ''}{result.change.toFixed(0)}%</Text>
+            </Text>
+            {kind === 'after' ? (
+              <Text style={[s.h3, { color: restRec ? C.red : C.teal, marginTop: 8 }]}>
+                {restRec ? '휴식 추천: 잠깐 쉬면서 호흡 가이드를 해 보세요' : '컨디션 유지 중이에요'}
+              </Text>
+            ) : null}
+          </View>
+        ) : kind !== 'baseline' ? (
+          <Text style={[s.caption, { marginTop: 10 }]}>비교할 {kind === 'after' ? '기준(공부 전)' : '공부 후'} 측정이 아직 없어요.</Text>
+        ) : null}
+      </View>
+    );
+  };
+
+  // ----- 화면: 탭 -----
+  return (
+    <View style={s.root}>
+      <Text style={s.title}>StudyPulse</Text>
+      {USE_MOCK ? <Text style={s.mockBanner}>데모 모드: 가짜 수치입니다 (실제 측정 아님)</Text> : null}
+      <View style={s.tabs}>
+        {[['measure', '측정'], ['history', '기록'], ['breath', '호흡']].map(([k, t]) => (
+          <Chip key={k} title={t} active={tab === k} onPress={() => setTab(k)} />
+        ))}
+      </View>
+
+      {tab === 'measure' && (
+        <ScrollView contentContainerStyle={{ paddingBottom: 40 }}>
+          <Text style={s.label}>참가자 코드 (익명)</Text>
+          <TextInput style={s.input} value={subject} onChangeText={setSubject} autoCapitalize="characters" />
+          <Text style={s.label}>측정 종류</Text>
+          <View style={s.row}>
+            {Object.keys(KIND_LABEL).map((k) => (
+              <Chip key={k} title={KIND_LABEL[k]} active={kind === k} onPress={() => setKind(k)} />
+            ))}
+          </View>
+          <View style={s.timerBox}>
+            <Text style={s.h3}>{studyStart ? `공부 중 · ${studyElapsedMin}분 경과` : '공부 타이머 꺼짐'}</Text>
+            <Text style={s.caption}>{studyStart ? `${STUDY_ALERT_MIN}분마다 측정 알림 (앱이 켜져 있을 때)` : '기준 측정을 저장하면 자동으로 시작돼요'}</Text>
+            <View style={s.row}>
+              {!studyStart ? <Chip title="공부 시작" onPress={startStudy} /> : <Chip title="타이머 초기화" onPress={resetStudy} />}
+            </View>
+          </View>
+          {kind === 'after' && (
+            <>
+              <Text style={s.label}>공부한 시간 (분) — 비우면 타이머 값 사용</Text>
+              <TextInput style={s.input} value={studyMin} onChangeText={setStudyMin} keyboardType="number-pad" placeholder={studyStart ? `자동: ${studyElapsedMin}분` : '예: 100'} />
+            </>
+          )}
+          <Btn title={`측정 시작 (${MEASURE_SEC}초)`} onPress={begin} disabled={phase === 'analyzing'} />
+          <Btn title="서버 연결 확인" ghost onPress={checkServer} />
+          {renderResult()}
+        </ScrollView>
+      )}
+
+      {tab === 'history' && (
+        <ScrollView contentContainerStyle={{ paddingBottom: 40 }}>
+          <Text style={s.label}>{subject} 측정 기록 (최근 50개)</Text>
+          {history.length === 0 ? <Text style={s.sub}>아직 기록이 없어요.</Text> : null}
+          {history.map((h) => (
+            <View key={h.id} style={s.hrow}>
+              <View style={{ flex: 1 }}>
+                <Text style={s.h3}>{KIND_LABEL[h.kind] || h.kind}</Text>
+                <Text style={s.caption}>{new Date(h.ts).toLocaleString('ko-KR')}{h.study_min ? ` · 공부 ${h.study_min}분` : ''}</Text>
+              </View>
+              <View style={{ alignItems: 'flex-end' }}>
+                <Text style={s.body}>HR {h.hr} · RMSSD {h.rmssd}</Text>
+                {h.change_pct !== null && h.change_pct !== undefined ? (
+                  <Text style={s.caption}>{h.change_pct >= 0 ? '+' : ''}{Number(h.change_pct).toFixed(0)}%</Text>
+                ) : null}
+              </View>
+            </View>
+          ))}
+          <Btn title="새로고침" ghost onPress={loadHistory} />
+          <Btn
+            title="이 참가자 기록 삭제"
+            ghost
+            onPress={() => Alert.alert('삭제할까요?', `${subject}의 기록이 모두 지워져요.`, [
+              { text: '취소', style: 'cancel' },
+              { text: '삭제', style: 'destructive', onPress: async () => { await dbClear(subject); loadHistory(); } },
+            ])}
+          />
+        </ScrollView>
+      )}
+
+      {tab === 'breath' && <Breathing onGoMeasure={() => { setKind('breath'); setTab('measure'); }} />}
+    </View>
+  );
+}
+
+const Stat = ({ label, value, unit }) => (
+  <View style={{ alignItems: 'center', flex: 1 }}>
+    <Text style={s.caption}>{label}</Text>
+    <Text style={s.big}>{value}</Text>
+    <Text style={s.caption}>{unit}</Text>
+  </View>
+);
+
+const s = StyleSheet.create({
+  root: { flex: 1, backgroundColor: C.white, paddingTop: 56, paddingHorizontal: 20 },
+  title: { fontSize: 26, fontWeight: '800', color: C.navy, marginBottom: 12 },
+  tabs: { flexDirection: 'row', gap: 8, marginBottom: 12 },
+  mockBanner: { backgroundColor: '#FDECEA', color: '#B3412E', fontWeight: '700', fontSize: 13, padding: 8, borderRadius: 6, marginBottom: 10, overflow: 'hidden' },
+  row: { flexDirection: 'row', gap: 8, marginVertical: 8, alignItems: 'center' },
+  center: { alignItems: 'center', paddingVertical: 20, gap: 12 },
+  label: { fontSize: 14, fontWeight: '700', color: C.teal, marginTop: 14 },
+  input: { backgroundColor: C.light, borderRadius: 8, padding: 12, fontSize: 16, color: C.navy, marginTop: 6 },
+  chip: { paddingVertical: 8, paddingHorizontal: 14, borderRadius: 20, backgroundColor: C.light },
+  chipActive: { backgroundColor: C.teal },
+  chipText: { color: C.navy, fontWeight: '600' },
+  btn: { backgroundColor: C.teal, borderRadius: 10, paddingVertical: 14, alignItems: 'center', marginTop: 12, minWidth: 200 },
+  btnGhost: { backgroundColor: C.white, borderWidth: 1.5, borderColor: C.teal },
+  btnText: { color: C.white, fontSize: 16, fontWeight: '700' },
+  card: { backgroundColor: C.light, borderRadius: 12, padding: 16, marginTop: 18 },
+  h2: { fontSize: 22, fontWeight: '800', color: C.navy },
+  h3: { fontSize: 16, fontWeight: '700', color: C.navy },
+  sub: { fontSize: 14, color: C.gray },
+  body: { fontSize: 15, color: C.navy },
+  caption: { fontSize: 12, color: C.gray, marginTop: 2 },
+  hint: { fontSize: 14, color: C.navy, marginTop: 6 },
+  timerBox: { backgroundColor: C.light, borderRadius: 10, padding: 12, marginTop: 14 },
+  big: { fontSize: 30, fontWeight: '800', color: C.teal },
+  circle: { width: 220, height: 220, borderRadius: 110, backgroundColor: C.teal, alignItems: 'center', justifyContent: 'center', marginVertical: 24 },
+  circleText: { color: C.white, fontSize: 16, fontWeight: '700', textAlign: 'center', paddingHorizontal: 20 },
+  hrow: { flexDirection: 'row', paddingVertical: 12, borderBottomWidth: 1, borderBottomColor: C.light },
+  recWrap: { flex: 1, backgroundColor: C.navy },
+  camera: { height: 140, marginTop: 56, marginHorizontal: 20, borderRadius: 12, overflow: 'hidden' },
+  recPanel: { padding: 24, alignItems: 'center', gap: 10 },
+  recTitle: { color: C.white, fontSize: 18, fontWeight: '800', textAlign: 'center' },
+  recSub: { color: '#8FA3BF', fontSize: 14, textAlign: 'center' },
+  recTime: { color: C.white, fontSize: 40, fontWeight: '800', marginTop: 12 },
+  barBg: { width: '100%', height: 8, backgroundColor: '#33415f', borderRadius: 4, overflow: 'hidden' },
+  barFill: { height: 8, backgroundColor: C.teal },
+});
