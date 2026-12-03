@@ -480,11 +480,14 @@ export default function App() {
               <TextInput style={s.input} value={studyMin} onChangeText={setStudyMin} keyboardType="number-pad" placeholder={studyStart ? `자동: ${studyElapsedMin}분` : '예: 100'} />
             </>
           )}
-          <View style={s.guideBox}>
-            <Text style={s.guideTitle}>잘 재는 방법</Text>
-            <Text style={s.guideLine}>1. 손가락 끝으로 카메라와 플래시를 함께 덮어요</Text>
-            <Text style={s.guideLine}>2. 세게 누르지 말고 가볍게 대요</Text>
-            <Text style={s.guideLine}>3. 팔꿈치를 책상에 받치고 {MEASURE_SEC}초간 가만히 있어요</Text>
+          <View style={[s.guideBox, { flexDirection: 'row', alignItems: 'center' }]}>
+            <View style={{ flex: 1, paddingRight: 8 }}>
+              <Text style={s.guideTitle}>잘 재는 방법</Text>
+              <Text style={s.guideLine}>1. 손가락 끝으로 카메라와 플래시를 함께 덮어요</Text>
+              <Text style={s.guideLine}>2. 세게 누르지 말고 가볍게 대요</Text>
+              <Text style={s.guideLine}>3. 팔꿈치를 책상에 받치고 {MEASURE_SEC}초간 가만히 있어요</Text>
+            </View>
+            <FingerGuide />
           </View>
           <Btn title={`측정 시작 (${MEASURE_SEC}초)`} onPress={begin} disabled={phase === 'analyzing'} />
           <Btn title="서버 연결 확인" ghost onPress={checkServer} />
@@ -532,6 +535,20 @@ export default function App() {
     </View>
   );
 }
+
+// 폰 뒷면과 손가락 위치 그림 (카메라 렌즈와 플래시를 손가락이 함께 덮는 모습)
+const FingerGuide = () => (
+  <View style={{ width: 86, height: 130 }}>
+    <View style={{ position: 'absolute', left: 8, top: 0, width: 70, height: 130, borderRadius: 14, backgroundColor: '#C9D3E0', borderWidth: 2, borderColor: C.navy }} />
+    <View style={{ position: 'absolute', left: 14, top: 8, width: 38, height: 38, borderRadius: 10, backgroundColor: '#3B4560' }} />
+    <View style={{ position: 'absolute', left: 18, top: 12, width: 14, height: 14, borderRadius: 7, backgroundColor: '#11151F', borderWidth: 2, borderColor: '#8A93A6' }} />
+    <View style={{ position: 'absolute', left: 18, top: 29, width: 14, height: 14, borderRadius: 7, backgroundColor: '#11151F', borderWidth: 2, borderColor: '#8A93A6' }} />
+    <View style={{ position: 'absolute', left: 38, top: 18, width: 9, height: 9, borderRadius: 5, backgroundColor: '#FFE9A8' }} />
+    <View style={{ position: 'absolute', left: 6, top: 2, width: 50, height: 52, borderRadius: 26, backgroundColor: '#F2C9A5', opacity: 0.8, borderWidth: 2, borderColor: '#D9A67C', alignItems: 'center', justifyContent: 'center' }}>
+      <Text style={{ fontSize: 10, fontWeight: '800', color: '#7A4B24' }}>손가락</Text>
+    </View>
+  </View>
+);
 
 // RMSSD 변화 그래프 (오래된 것 -> 최신 순, 최대 10개). 막대 색: 기준=회색, 공부 후=주황, 호흡 후=청록
 const KIND_COLOR = { baseline: '#8A93A6', after: '#E08A2E', breath: '#2A7F8E' };
