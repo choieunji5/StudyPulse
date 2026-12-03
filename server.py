@@ -10,6 +10,7 @@ from scipy.interpolate import CubicSpline
 from scipy.signal import butter, detrend, filtfilt, find_peaks, medfilt, welch
 
 app = Flask(__name__)
+LAST = {}   # 디버그용: 마지막 측정의 원신호(빨강 평균)와 결과 (/debug/last)
 
 FS = 30.0          # 균일 재샘플링 주파수(Hz)
 SKIP_SEC = 5       # 촬영 초반(노출 안정화) 제외
@@ -41,6 +42,10 @@ def extract_red(path):
 
 def analyze_video(path):
     raw, ts = extract_red(path)
+    if len(raw):
+        LAST.clear()
+        LAST["raw"] = [round(float(v), 2) for v in raw]
+        LAST["ts"] = [round(float(t), 4) for t in ts]
     if len(raw) == 0:
         return {"ok": False, "reason": "영상을 읽지 못했어요(코덱 문제 가능). 다시 촬영해 주세요."}
     if len(raw) < FS * (SKIP_SEC + MIN_SEC):
@@ -98,6 +103,8 @@ def analyze_video(path):
         "ok": True, "hr": round(float(hr), 1), "rmssd": round(rmssd, 1), "sdnn": round(sdnn, 1),
         "sqi": sqi, "beats": int(valid.sum()), "valid_ratio": round(valid_ratio, 3),
         "spec_conc": round(spec_conc, 3), "saturated": round(saturated, 3),
+        "frames": int(len(raw)), "dur_s": round(float(ts[-1] - ts[0]), 1),
+        "fps_est": round(len(raw) / max(float(ts[-1] - ts[0]), 1e-6), 1), "n_peaks": int(len(peaks)),
         "good": sqi >= SQI_MIN, "waveform": [round(float(v), 3) for v in wf],
     }
 
@@ -105,6 +112,12 @@ def analyze_video(path):
 @app.get("/health")
 def health():
     return jsonify({"status": "ok"})
+
+
+@app.get("/debug/last")
+def debug_last():
+    """마지막 측정의 신호를 JSON으로 반환 (알고리즘 튜닝용, 제출 후 삭제 권장)"""
+    return jsonify(LAST)
 
 
 @app.post("/analyze")
@@ -122,6 +135,7 @@ def analyze():
     try:
         res = analyze_video(path)
         t2 = time.time()
+        LAST["result"] = {k: v for k, v in res.items() if k != "waveform"}
         res["timing"] = {"upload_s": round(t1 - t0, 1), "analyze_s": round(t2 - t1, 1), "mb": round(size_mb, 1)}
         print(f"[analyze] size={size_mb:.1f}MB upload={t1 - t0:.1f}s analyze={t2 - t1:.1f}s ok={res.get('ok')}", flush=True)
         return jsonify(res)
