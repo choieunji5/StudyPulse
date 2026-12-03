@@ -367,9 +367,19 @@ export default function App() {
           enableTorch={torchOn}
           onCameraReady={onCameraReady}
         />
+        {/* 화면 모서리 표시: 폰 뒷면 카메라·플래시가 화면 기준 어디 쪽에 있는지 (뒷면 왼쪽 위 = 화면에서는 오른쪽 위) */}
+        <View pointerEvents="none" style={s.lensMark}>
+          <View style={s.lensRing} />
+          <Text style={s.lensText}>카메라·플래시{'\n'}(화면 뒤쪽)</Text>
+        </View>
         <View style={s.recPanel}>
-          <Text style={s.recTitle}>손가락으로 카메라와 플래시를 가볍게 덮으세요</Text>
-          <Text style={s.recSub}>세게 누르지 말고, 손과 팔을 고정한 채 가만히 앉아 계세요</Text>
+          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 12 }}>
+            <View style={{ flex: 1 }}>
+              <Text style={s.recTitle}>손가락으로 카메라와 플래시를 가볍게 덮으세요</Text>
+              <Text style={s.recSub}>위 오른쪽 표시의 뒤쪽이 카메라예요. 위 영상이 붉게 변하면 잘 덮인 거예요. 손과 팔을 고정하세요</Text>
+            </View>
+            <FingerGuide />
+          </View>
           <Text style={s.recTime}>{elapsed} / {MEASURE_SEC}초</Text>
           <View style={s.barBg}><View style={[s.barFill, { width: `${Math.min(100, (elapsed / MEASURE_SEC) * 100)}%` }]} /></View>
           <Btn title={torchOn ? '플래시 끄기' : '플래시 켜기'} ghost onPress={() => setTorchOn((v) => !v)} />
@@ -621,8 +631,11 @@ const s = StyleSheet.create({
   recWrap: { flex: 1, backgroundColor: C.navy },
   camera: { height: 140, marginTop: 56, marginHorizontal: 20, borderRadius: 12, overflow: 'hidden' },
   recPanel: { padding: 24, alignItems: 'center', gap: 10 },
-  recTitle: { color: C.white, fontSize: 18, fontWeight: '800', textAlign: 'center' },
-  recSub: { color: '#8FA3BF', fontSize: 14, textAlign: 'center' },
+  recTitle: { color: C.white, fontSize: 17, fontWeight: '800' },
+  recSub: { color: '#8FA3BF', fontSize: 13, marginTop: 6 },
+  lensMark: { position: 'absolute', top: 62, right: 30, alignItems: 'center', zIndex: 5 },
+  lensRing: { width: 46, height: 46, borderRadius: 23, borderWidth: 3, borderColor: '#FFD166', borderStyle: 'dashed', backgroundColor: 'rgba(255,209,102,0.25)' },
+  lensText: { color: '#FFD166', fontSize: 10, fontWeight: '800', textAlign: 'center', marginTop: 2 },
   recTime: { color: C.white, fontSize: 40, fontWeight: '800', marginTop: 12 },
   barBg: { width: '100%', height: 8, backgroundColor: '#33415f', borderRadius: 4, overflow: 'hidden' },
   barFill: { height: 8, backgroundColor: C.teal },
