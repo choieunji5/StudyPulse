@@ -9,8 +9,8 @@ import { CameraView, useCameraPermissions, useMicrophonePermissions } from 'expo
 import * as SQLite from 'expo-sqlite';
 
 // ===== 설정 (여기만 바꾸면 됨) =====
-const USE_MOCK = true;        // true: 서버 없이 앱 흐름만 테스트(가짜 수치). 실제 측정은 false로!
-const SERVER_URL = 'http://192.168.0.10:5000'; // 실제 분석 서버 주소 (PC의 IP 또는 클라우드 주소)
+const USE_MOCK = false;        // true: 서버 없이 앱 흐름만 테스트(가짜 수치). 실제 측정은 false로!
+const SERVER_URL = 'https://studypulse-ve09.onrender.com'; // 실제 분석 서버 주소 (PC의 IP 또는 클라우드 주소)
 const MEASURE_SEC = USE_MOCK ? 10 : 60;  // 측정 시간(초). 서버 분석은 최소 30초 이상 필요
 const REST_DROP_PCT = 15;     // 기준선 대비 RMSSD가 이 비율 이상 떨어지면 휴식 추천
 const STUDY_ALERT_MIN = 50;   // 공부 타이머가 이 간격(분)마다 측정하라고 알려줌 (앱이 켜져 있을 때만)
@@ -34,6 +34,10 @@ const getDb = () => {
            study_min INTEGER,
            hr REAL, rmssd REAL, sdnn REAL, sqi REAL,
            change_pct REAL
+         );
+         CREATE TABLE IF NOT EXISTS logs (
+           id INTEGER PRIMARY KEY AUTOINCREMENT,
+           ts TEXT, msg TEXT
          );`
       );
       return db;
@@ -55,6 +59,17 @@ const dbLatest = async (subject, kind) => {
 const dbList = async (subject) => {
   const db = await getDb();
   return db.getAllAsync('SELECT * FROM sessions WHERE subject=? ORDER BY id DESC LIMIT 50', [subject]);
+};
+// 진단 로그: 앱이 재시작돼도 어느 단계까지 갔는지 확인할 수 있게 DB에 저장
+const logEvent = async (msg) => {
+  try {
+    const db = await getDb();
+    await db.runAsync('INSERT INTO logs (ts, msg) VALUES (?,?)', [new Date().toISOString(), String(msg).slice(0, 300)]);
+  } catch (e) {}
+};
+const dbLogs = async () => {
+  const db = await getDb();
+  return db.getAllAsync('SELECT * FROM logs ORDER BY id DESC LIMIT 25');
 };
 const dbClear = async (subject) => {
   const db = await getDb();
@@ -150,6 +165,27 @@ function Wave({ data }) {
   );
 }
 
+// 영상 업로드: 최신 Expo의 fetch는 {uri,name,type} 형태의 FormData를 지원하지 않아 XHR 사용
+// (서버가 잠들어 있으면 첫 응답이 느릴 수 있어 대기 시간을 넉넉히 둠)
+const uploadVideo = (uri, name, type, onProgress) =>
+  new Promise((resolve, reject) => {
+    const form = new FormData();
+    form.append('video', { uri, name, type });
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST', `${SERVER_URL}/analyze`);
+    xhr.timeout = 600000;
+    xhr.upload.onprogress = (e) => {
+      if (onProgress && e.lengthComputable) onProgress(Math.round((e.loaded / e.total) * 100));
+    };
+    xhr.onload = () => {
+      try { resolve(JSON.parse(xhr.responseText)); }
+      catch (e) { reject(new Error(`서버 응답 오류(${xhr.status}): ${String(xhr.responseText).slice(0, 120)}`)); }
+    };
+    xhr.onerror = () => reject(new Error('네트워크 오류 (인터넷 연결 또는 서버 주소 확인)'));
+    xhr.ontimeout = () => reject(new Error('서버 응답 시간 초과 (10분)'));
+    xhr.send(form);
+  });
+
 // ===== 메인 앱 =====
 export default function App() {
   const [tab, setTab] = useState('measure');          // measure | history | breath
@@ -162,6 +198,8 @@ export default function App() {
   const [history, setHistory] = useState([]);
   const [perm, requestPerm] = useCameraPermissions();
   const [micPerm, requestMic] = useMicrophonePermissions();
+  const [statusText, setStatusText] = useState('');
+  const [logs, setLogs] = useState([]);
   const [torchOn, setTorchOn] = useState(false);      // 플래시(토치): 녹화 시작 후에 켠다
   const [studyStart, setStudyStart] = useState(null);   // 공부 타이머 시작 시각(ms)
   const [now, setNow] = useState(Date.now());
@@ -176,7 +214,11 @@ export default function App() {
     try { setHistory(await dbList(subject)); } catch (e) { Alert.alert('DB 오류', String(e)); }
   }, [subject]);
 
-  useEffect(() => { if (tab === 'history') loadHistory(); }, [tab, loadHistory]);
+  const loadLogs = useCallback(async () => {
+    try { setLogs(await dbLogs()); } catch (e) {}
+  }, []);
+  useEffect(() => { logEvent('앱 시작(또는 재시작)'); }, []);
+  useEffect(() => { if (tab === 'history') { loadHistory(); loadLogs(); } }, [tab, loadHistory, loadLogs]);
   useEffect(() => () => clearInterval(timerRef.current), []);
 
   // 공부 타이머: 1초마다 갱신, 설정 간격마다 측정 알림
@@ -225,10 +267,12 @@ export default function App() {
     await new Promise((r) => setTimeout(r, 700)); // 플래시 안정화
     timerRef.current = setInterval(() => setElapsed((e) => e + 1), 1000);
     try {
+      logEvent(`녹화 시작 (${MEASURE_SEC}초, ${kind})`);
       const rec = camRef.current.recordAsync({ maxDuration: MEASURE_SEC, mute: true, videoQuality: '480p' });
       // 녹화 시작 직후에 토치를 켜야 iOS에서 꺼지지 않음 (서버는 초반 5초를 분석에서 제외)
       setTimeout(() => setTorchOn(true), 800);
       const video = await rec;
+      logEvent(`녹화 완료: ${video && video.uri ? String(video.uri).slice(-40) : '없음'}`);
       clearInterval(timerRef.current);
       setTorchOn(false);
       if (cancelRef.current) { setPhase('idle'); return; }
@@ -236,6 +280,7 @@ export default function App() {
     } catch (e) {
       clearInterval(timerRef.current);
       setPhase('idle');
+      logEvent(`촬영 오류: ${e}`);
       Alert.alert('촬영 오류', String(e));
     }
   };
@@ -250,6 +295,8 @@ export default function App() {
 
   const analyze = async (uri) => {
     setPhase('analyzing');
+    setStatusText('업로드 준비 중...');
+    logEvent('분석 시작(업로드 준비)');
     try {
       if (USE_MOCK) {
         // 데모 모드: 서버 호출 없이 가짜 값 생성 (UI·DB·휴식 추천 흐름 테스트용)
@@ -276,10 +323,13 @@ export default function App() {
         return;
       }
       const ext = (uri.split('.').pop() || 'mov').toLowerCase();
-      const form = new FormData();
-      form.append('video', { uri, name: `ppg.${ext}`, type: ext === 'mp4' ? 'video/mp4' : 'video/quicktime' });
-      const res = await fetch(`${SERVER_URL}/analyze`, { method: 'POST', body: form });
-      const data = await res.json();
+      let lastBucket = -1;
+      const data = await uploadVideo(uri, `ppg.${ext}`, ext === 'mp4' ? 'video/mp4' : 'video/quicktime', (pct) => {
+        setStatusText(pct >= 100 ? '서버가 분석 중... (무료 서버라 1~3분 걸릴 수 있어요)' : `영상 업로드 ${pct}%`);
+        const b = Math.floor(pct / 25);
+        if (b !== lastBucket) { lastBucket = b; logEvent(`업로드 ${pct}%`); }
+      });
+      logEvent(`서버 응답: ok=${data.ok} good=${data.good} sqi=${data.sqi} ${data.reason || ''} ${data.timing ? JSON.stringify(data.timing) : ''}`);
       if (!data.ok) { setResult({ error: data.reason }); setPhase('done'); return; }
       if (!data.good) {
         setResult({ ...data, poor: true });
@@ -299,6 +349,7 @@ export default function App() {
       if (kind === 'baseline' && !studyStart) startStudy();
       setPhase('done');
     } catch (e) {
+      logEvent(`통신 실패: ${e}`);
       setResult({ error: `서버 통신 실패: ${e}\n서버 주소(${SERVER_URL})를 확인하세요.` });
       setPhase('done');
     }
@@ -331,7 +382,7 @@ export default function App() {
   // ----- 결과 카드 -----
   const renderResult = () => {
     if (phase === 'analyzing') {
-      return <View style={s.center}><ActivityIndicator size="large" color={C.teal} /><Text style={s.sub}>서버에서 분석 중...</Text></View>;
+      return <View style={s.center}><ActivityIndicator size="large" color={C.teal} /><Text style={s.sub}>{statusText || '서버에서 분석 중...'}</Text></View>;
     }
     if (!result) return null;
     if (result.error) return <View style={s.card}><Text style={[s.h3, { color: C.red }]}>측정 실패</Text><Text style={s.body}>{result.error}</Text></View>;
@@ -446,6 +497,11 @@ export default function App() {
               { text: '삭제', style: 'destructive', onPress: async () => { await dbClear(subject); loadHistory(); } },
             ])}
           />
+          <Text style={s.label}>진단 로그 (최근 25개, 위가 최신)</Text>
+          {logs.length === 0 ? <Text style={s.caption}>로그 없음</Text> : null}
+          {logs.map((l) => (
+            <Text key={l.id} style={s.caption}>{new Date(l.ts).toLocaleTimeString('ko-KR')}  {l.msg}</Text>
+          ))}
         </ScrollView>
       )}
 
