@@ -226,6 +226,13 @@ export default function App() {
   const [micPerm, requestMic] = useMicrophonePermissions();
   const [statusText, setStatusText] = useState('');
   const [logs, setLogs] = useState([]);
+  const [splash, setSplash] = useState(true);           // 시작 로고 화면
+  const splashAnim = useRef(new Animated.Value(0)).current;
+  useEffect(() => {
+    Animated.timing(splashAnim, { toValue: 1, duration: 700, easing: Easing.out(Easing.cubic), useNativeDriver: true }).start();
+    const id = setTimeout(() => setSplash(false), 2000);
+    return () => clearTimeout(id);
+  }, [splashAnim]);
   const [torchOn, setTorchOn] = useState(false);      // 플래시(토치): 녹화 시작 후에 켠다
   const [studyStart, setStudyStart] = useState(null);   // 공부 타이머 시작 시각(ms)
   const [now, setNow] = useState(Date.now());
@@ -505,7 +512,23 @@ export default function App() {
   // ----- 화면: 탭 -----
   return (
     <View style={s.root}>
-      <Text style={s.title}>StudyPulse</Text>
+      {splash ? (
+        <View style={s.splash}>
+          <Animated.View style={{ opacity: splashAnim, transform: [{ scale: splashAnim.interpolate({ inputRange: [0, 1], outputRange: [0.7, 1] }) }], alignItems: 'center' }}>
+            <Logo size={110} />
+            <Text style={s.splashTitle}>StudyPulse</Text>
+            <Text style={s.splashSub}>공부 컨디션을 맥박으로 읽는 휴식 알림 앱</Text>
+          </Animated.View>
+          <Text style={s.splashFoot}>휴먼바이오융합전공 · 디지털헬스케어플랫폼</Text>
+        </View>
+      ) : null}
+      <View style={s.header}>
+        <Logo size={38} />
+        <View style={{ marginLeft: 10 }}>
+          <Text style={s.title}>StudyPulse</Text>
+          <Text style={s.tagline}>공부 컨디션을 맥박으로 읽는 휴식 알림</Text>
+        </View>
+      </View>
       {USE_MOCK ? <Text style={s.mockBanner}>데모 모드: 가짜 수치입니다 (실제 측정 아님)</Text> : null}
       <View style={s.tabs}>
         {[['measure', '측정'], ['study', '공부'], ['history', '기록'], ['breath', '호흡']].map(([k, t]) => (
@@ -697,6 +720,21 @@ const TrendChart = ({ items }) => {
   );
 };
 
+// 앱 로고: 청록 둥근 사각형 안에 맥박(파형) 막대
+const Logo = ({ size = 40 }) => {
+  const hs = [0.3, 0.55, 1, 0.45, 0.75, 0.35];
+  const inner = size * 0.56;
+  return (
+    <View style={{ width: size, height: size, borderRadius: size * 0.26, backgroundColor: C.teal, alignItems: 'center', justifyContent: 'center' }}>
+      <View style={{ flexDirection: 'row', alignItems: 'center', height: inner, gap: Math.max(2, size * 0.04) }}>
+        {hs.map((h, i) => (
+          <View key={i} style={{ width: Math.max(3, size * 0.07), height: inner * h, borderRadius: size * 0.04, backgroundColor: '#FFFFFF' }} />
+        ))}
+      </View>
+    </View>
+  );
+};
+
 const Stat = ({ label, value, unit }) => (
   <View style={{ alignItems: 'center', flex: 1 }}>
     <Text style={s.caption}>{label}</Text>
@@ -707,7 +745,13 @@ const Stat = ({ label, value, unit }) => (
 
 const s = StyleSheet.create({
   root: { flex: 1, backgroundColor: C.white, paddingTop: 56, paddingHorizontal: 20 },
-  title: { fontSize: 26, fontWeight: '800', color: C.navy, marginBottom: 12 },
+  header: { flexDirection: 'row', alignItems: 'center', marginBottom: 12 },
+  title: { fontSize: 24, fontWeight: '800', color: C.navy },
+  tagline: { fontSize: 12, color: '#6B7A90', marginTop: 1 },
+  splash: { position: 'absolute', top: 0, left: 0, right: 0, bottom: 0, backgroundColor: C.navy, alignItems: 'center', justifyContent: 'center', zIndex: 100 },
+  splashTitle: { color: '#FFFFFF', fontSize: 34, fontWeight: '800', marginTop: 22 },
+  splashSub: { color: '#8FA3BF', fontSize: 14, marginTop: 8 },
+  splashFoot: { position: 'absolute', bottom: 44, color: '#5F7391', fontSize: 12 },
   tabs: { flexDirection: 'row', gap: 8, marginBottom: 12 },
   studyHero: { backgroundColor: C.navy, borderRadius: 14, padding: 18, alignItems: 'center' },
   studyHeroLabel: { color: '#8FA3BF', fontSize: 13, fontWeight: '700' },
